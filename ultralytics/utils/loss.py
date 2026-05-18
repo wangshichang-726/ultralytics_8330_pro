@@ -1246,3 +1246,114 @@ class TVPSegmentLoss(TVPDetectLoss):
         vp_loss = self.vp_criterion(preds, batch)
         cls_loss = vp_loss[0][2]
         return cls_loss, vp_loss[1]
+
+
+class v8DetectionLossFocal(v8DetectionLoss):
+    """Criterion class for computing training losses for YOLOv8 detection with Focal Loss + class weighting.
+
+    Extends v8DetectionLoss to replace BCE classification loss with Focal Loss weighted by class,
+    designed to handle class imbalance — e.g. giving rare classes (like Crack) higher loss weight.
+
+    Attributes:
+        focal_gamma (float): Focal loss focusing parameter. Higher = more focus on hard examples.
+        cls_alpha (torch.Tensor): Per-class positive weight multipliers [nc]. Weight > 1.0 increases
+                                  loss for that class on assigned anchors. Only applied to positive
+                                  (target>0) positions, so negative predictions are unaffected.
+    """
+
+    def __init__(self, model, tal_topk: int = 10, tal_topk2: int | None = None,
+                 focal_gamma: float = 1.5, cls_alpha: list | None = None):
+        """Initialize v8DetectionLossFocal with model, focal loss params, and per-class positive weights.
+
+        Args:
+            model: YOLO model (de-paralleled).
+            tal_topk: Top-k for TaskAlignedAssigner (one-to-many assignment).
+            tal_topk2: Top-k for one-to-one assignment (if end2end).
+            focal_gamma: Focal loss gamma parameter. Higher values down-weight easy examples more.
+            cls_alpha: Per-class positive weight multipliers, e.g. [1.0, 3.0, 1.0] gives 3x weight
+                       to class-1 positive anchors. Only affects positive (target>0) positions.
+                       If None, defaults to uniform [1.0] * nc.
+        """
+        super().__init__(model, tal_topk, tal_topk2)
+        self.focal_gamma = focal_gamma
+        if cls_alpha is None:
+            self.cls_alpha = torch.ones(self.nc, device=self.device)
+        else:
+            assert len(cls_alpha) == self.nc, f"cls_alpha length {len(cls_alpha)} != nc {self.nc}"
+            self.cls_alpha = torch.tensor(cls_alpha, device=self.device, dtype=torch.float)
+        # Keep bce for loss computation, but we'll apply focal+weight on top
+        self.bce = nn.BCEWithLogitsLoss(reduction="none")
+
+    def get_assigned_targets_and_loss(self, preds: dict[str, torch.Tensor], batch: dict[str, Any]) -> tuple:
+        """Calculate detection loss using Focal Loss with per-class alpha weighting for classification."""
+        loss = torch.zeros(3, device=self.device)  # box, cls, dfl
+        pred_distri, pred_scores = (
+            preds["boxes"].permute(0, 2, 1).contiguous(),
+            preds["scores"].permute(0, 2, 1).contiguous(),
+        )
+        anchor_points, stride_tensor = make_anchors(preds["feats"], self.stride, 0.5)
+
+        dtype = pred_scores.dtype
+        batch_size = pred_scores.shape[0]
+        imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
+
+        # Targets
+        targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1)
+        targets = self.preprocess(targets.to(self.device), batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
+        gt_labels, gt_bboxes = targets.split((1, 4), 2)
+        mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+
+        # Pboxes
+        pred_bboxes = self.bbox_decode(anchor_points, pred_distri)
+
+        _, target_bboxes, target_scores, fg_mask, target_gt_idx = self.assigner(
+            pred_scores.detach().sigmoid(),
+            (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
+            anchor_points * stride_tensor,
+            gt_labels,
+            gt_bboxes,
+            mask_gt,
+        )
+
+        target_scores_sum = max(target_scores.sum(), 1)
+
+        # ── Classification loss: Focal Loss + per-class positive weight ──
+        target_scores_f = target_scores.to(dtype)
+        bce_loss = self.bce(pred_scores, target_scores_f)  # [b, a, nc], reduction='none'
+
+        # Focal modulation: (1 - p_t)^gamma  (focus on hard examples)
+        pred_prob = pred_scores.sigmoid()
+        p_t = target_scores_f * pred_prob + (1.0 - target_scores_f) * (1.0 - pred_prob)
+        focal_weight = (1.0 - p_t).pow(self.focal_gamma)
+
+        # Per-class positive weight: only scale loss where anchor is assigned to a class.
+        # For target>0 (assigned class): multiply by cls_weight[c]
+        # For target=0 (negative / other classes): no change (weight = 1.0)
+        cls_weight = self.cls_alpha.view(1, 1, -1)  # [1, 1, nc]
+        pos_mask = (target_scores_f > 0).float()     # [b, a, nc], 1 where assigned class
+        cls_factor = 1.0 + pos_mask * (cls_weight - 1.0)
+
+        loss[1] = (bce_loss * focal_weight * cls_factor).sum() / target_scores_sum
+
+        # Bbox loss
+        if fg_mask.sum():
+            loss[0], loss[2] = self.bbox_loss(
+                pred_distri,
+                pred_bboxes,
+                anchor_points,
+                target_bboxes / stride_tensor,
+                target_scores,
+                target_scores_sum,
+                fg_mask,
+                imgsz,
+                stride_tensor,
+            )
+
+        loss[0] *= self.hyp.box
+        loss[1] *= self.hyp.cls
+        loss[2] *= self.hyp.dfl
+        return (
+            (fg_mask, target_gt_idx, target_bboxes, anchor_points, stride_tensor),
+            loss,
+            loss.detach(),
+        )
