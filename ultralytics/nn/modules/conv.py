@@ -23,6 +23,7 @@ __all__ = (
     "Index",
     "LightConv",
     "RepConv",
+    "SPDConv",
     "SpatialAttention",
 )
 
@@ -86,6 +87,30 @@ class Conv(nn.Module):
         Returns:
             (torch.Tensor): Output tensor.
         """
+        return self.act(self.conv(x))
+
+
+class SPDConv(Conv):
+    """Space-to-Depth Convolution for small object detection.
+
+    Replaces strided convolution by slicing spatial dimensions into channel depth,
+    preserving all fine-grained features that stride-2 conv would discard.
+
+    Input spatial resolution is halved; input channels are quadrupled.
+    """
+
+    def __init__(self, c1, c2, k=1, s=1, p=None, g=1, d=1, act=True):
+        """Initialize SPDConv - c1 is multiplied by 4 internally due to space-to-depth."""
+        super().__init__(c1 * 4, c2, k, s, p, g, d, act)
+
+    def forward(self, x):
+        """Apply space-to-depth, then convolution, BN and activation."""
+        x = torch.cat([x[..., ::2, ::2], x[..., 1::2, ::2], x[..., ::2, 1::2], x[..., 1::2, 1::2]], 1)
+        return self.act(self.bn(self.conv(x)))
+
+    def forward_fuse(self, x):
+        """Apply space-to-depth, then convolution and activation without BN."""
+        x = torch.cat([x[..., ::2, ::2], x[..., 1::2, ::2], x[..., ::2, 1::2], x[..., 1::2, 1::2]], 1)
         return self.act(self.conv(x))
 
 
