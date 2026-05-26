@@ -147,6 +147,48 @@ def bbox_iou(
     return iou  # IoU
 
 
+def wasserstein_loss(
+    pred_boxes: torch.Tensor,
+    target_boxes: torch.Tensor,
+    xywh: bool = False,
+    constant: float = 12.8,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """Compute Normalized Wasserstein Distance (NWD) loss for bounding boxes.
+
+    Models bounding boxes as 2D Gaussian distributions and computes the Wasserstein distance
+    between them. More robust for small objects than IoU-based metrics.
+
+    Args:
+        pred_boxes (torch.Tensor): Predicted boxes of shape (N, 4) in xyxy or xywh format.
+        target_boxes (torch.Tensor): Target boxes of shape (N, 4) in xyxy or xywh format.
+        xywh (bool): If True, boxes are in (cx, cy, w, h) format. If False, (x1, y1, x2, y2).
+        constant (float): Dataset-specific normalization constant (default 12.8, from AI-TOD).
+        eps (float): Small value to avoid numerical issues.
+
+    Returns:
+        (torch.Tensor): NWD loss tensor of shape (N,), where loss = 1 - NWD.
+    """
+    if xywh:
+        cx1, cy1, w1, h1 = pred_boxes.chunk(4, -1)
+        cx2, cy2, w2, h2 = target_boxes.chunk(4, -1)
+    else:
+        x1, y1, x2, y2 = pred_boxes.chunk(4, -1)
+        cx1, cy1 = (x1 + x2) / 2, (y1 + y2) / 2
+        w1, h1 = (x2 - x1).clamp(eps), (y2 - y1).clamp(eps)
+        x1, y1, x2, y2 = target_boxes.chunk(4, -1)
+        cx2, cy2 = (x1 + x2) / 2, (y1 + y2) / 2
+        w2, h2 = (x2 - x1).clamp(eps), (y2 - y1).clamp(eps)
+
+    # 2-Wasserstein distance: W^2 = ||mu1-mu2||^2 + ||sigma1-sigma2||^2
+    w_dist = (cx1 - cx2).pow(2) + (cy1 - cy2).pow(2) + (w1 / 2 - w2 / 2).pow(2) + (h1 / 2 - h2 / 2).pow(2)
+
+    # Normalized Wasserstein Distance: exp(-sqrt(W^2) / C)
+    nwd = torch.exp(-torch.sqrt(w_dist + eps) / constant)
+
+    return 1.0 - nwd
+
+
 def mask_iou(mask1: torch.Tensor, mask2: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
     """Calculate masks IoU.
 

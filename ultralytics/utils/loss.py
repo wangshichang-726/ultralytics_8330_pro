@@ -14,7 +14,7 @@ from ultralytics.utils.ops import crop_mask, xywh2xyxy, xyxy2xywh
 from ultralytics.utils.tal import RotatedTaskAlignedAssigner, TaskAlignedAssigner, dist2bbox, dist2rbox, make_anchors
 from ultralytics.utils.torch_utils import autocast
 
-from .metrics import bbox_iou, probiou
+from .metrics import bbox_iou, probiou, wasserstein_loss
 from .tal import bbox2dist, rbox2dist
 
 
@@ -109,10 +109,18 @@ class DFLoss(nn.Module):
 class BboxLoss(nn.Module):
     """Criterion class for computing training losses for bounding boxes."""
 
-    def __init__(self, reg_max: int = 16):
-        """Initialize the BboxLoss module with regularization maximum and DFL settings."""
+    def __init__(self, reg_max: int = 16, nwd_ratio: float = 0.0, nwd_constant: float = 12.8):
+        """Initialize the BboxLoss module with regularization maximum, DFL settings, and NWD ratio.
+
+        Args:
+            reg_max (int): Maximum regularization value for DFL.
+            nwd_ratio (float): Ratio of NWD loss mixed into IoU loss. 0.0 = pure CIoU, 1.0 = pure NWD.
+            nwd_constant (float): Dataset-specific normalization constant for NWD.
+        """
         super().__init__()
         self.dfl_loss = DFLoss(reg_max) if reg_max > 1 else None
+        self.nwd_ratio = nwd_ratio
+        self.nwd_constant = nwd_constant
 
     def forward(
         self,
@@ -130,6 +138,15 @@ class BboxLoss(nn.Module):
         weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
         iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, CIoU=True)
         loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+
+        # NWD loss (mixed with CIoU for small object robustness)
+        if self.nwd_ratio > 0:
+            nwd_loss = wasserstein_loss(
+                pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, constant=self.nwd_constant
+            )
+            loss_iou = (1.0 - self.nwd_ratio) * loss_iou + self.nwd_ratio * (
+                (nwd_loss * weight.squeeze(-1)).sum() / target_scores_sum
+            )
 
         # DFL loss
         if self.dfl_loss:
@@ -357,7 +374,7 @@ class v8DetectionLoss:
             stride=self.stride.tolist(),
             topk2=tal_topk2,
         )
-        self.bbox_loss = BboxLoss(m.reg_max).to(device)
+        self.bbox_loss = BboxLoss(m.reg_max, nwd_ratio=getattr(h, "nwd_ratio", 0.0)).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
 
     def preprocess(self, targets: torch.Tensor, batch_size: int, scale_tensor: torch.Tensor) -> torch.Tensor:
