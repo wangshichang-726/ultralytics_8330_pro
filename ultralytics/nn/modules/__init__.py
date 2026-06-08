@@ -60,6 +60,7 @@ from .block import (
     SCDown,
     TorchVision,
 )
+from .mambaout import GatedCNNBlock
 from .conv import (
     CBAM,
     ChannelAttention,
@@ -154,6 +155,7 @@ __all__ = (
     "Detect",
     "Focus",
     "GhostBottleneck",
+    "GatedCNNBlock",
     "GhostConv",
     "HGBlock",
     "HGStem",
